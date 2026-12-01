@@ -333,9 +333,26 @@ const addAttachmentSchema = z.object({
   dataUrl: z.string().max(7 * 1024 * 1024),
 });
 
+// Pengusul organisasi boleh melampirkan file sementara task usulan masih PENDING.
+async function requireAttachmentAccess(taskId: string, userId?: string) {
+  const checked = await requireTaskMembership(taskId, userId);
+  if (!('error' in checked) || checked.error !== 403 || !userId) return checked;
+
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: { organizationId: true, approval: true },
+  });
+  if (!task?.organizationId || task.approval !== 'PENDING') return checked;
+
+  const orgMember = await prisma.organizationMember.findUnique({
+    where: { organizationId_userId: { organizationId: task.organizationId, userId } },
+  });
+  return orgMember ? { orgMember } : checked;
+}
+
 export async function addAttachment(req: Request, res: Response) {
   const body = addAttachmentSchema.parse(req.body);
-  const checked = await requireTaskMembership(req.params.taskId, req.userId);
+  const checked = await requireAttachmentAccess(req.params.taskId, req.userId);
   if ('error' in checked) {
     return checked.error === 404
       ? sendError(res, 404, 'Task tidak ditemukan')

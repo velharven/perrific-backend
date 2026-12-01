@@ -40,6 +40,11 @@ export async function listMyTeams(req: Request, res: Response) {
       members: {
         include: { user: { select: { id: true, name: true, email: true, avatarUrl: true } } },
       },
+      projects: {
+        where: { status: 'ACTIVE' },
+        select: { id: true, name: true, status: true },
+        orderBy: { name: 'asc' },
+      },
     },
   });
   // Kode invite + kedaluwarsa hanya untuk admin tim atau role kelola invite.
@@ -95,6 +100,11 @@ export async function createTeam(req: Request, res: Response) {
     include: {
       members: {
         include: { user: { select: { id: true, name: true, email: true, avatarUrl: true } } },
+      },
+      projects: {
+        where: { status: 'ACTIVE' },
+        select: { id: true, name: true, status: true },
+        orderBy: { name: 'asc' },
       },
     },
   });

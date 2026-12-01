@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { sendError } from '../lib/errors';
 import { emitToUser } from '../lib/socket';
+import { assigneesInclude, columnSelect, createdBySelect, uniqIds, withAssignees } from '../lib/taskAssignees';
 
 const createOrgSchema = z.object({
   name: z.string().trim().min(1, 'Nama organisasi wajib diisi').max(60, 'Nama maksimal 60 karakter'),
@@ -23,11 +24,22 @@ const proposeProjectSchema = z.object({
 
 const sendTaskSchema = z.object({
   projectId: z.string().min(1, 'Project tujuan wajib dipilih'),
+  columnId: z.string().min(1).optional(),
   title: z.string().trim().min(1, 'Judul task wajib diisi').max(120),
   description: z.string().max(2000).optional(),
   priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).default('MEDIUM'),
   dueDate: z.string().optional(),
+  assigneeIds: z.array(z.string().min(1)).optional(),
 });
+
+const connectTeamSchema = z
+  .object({
+    teamId: z.string().min(1).optional(),
+    teamIds: z.array(z.string().min(1)).min(1).optional(),
+  })
+  .refine((d) => Boolean(d.teamId || (d.teamIds && d.teamIds.length > 0)), {
+    message: 'Minimal satu tim harus dipilih',
+  });
 
 const addMemberSchema = z.object({
   email: z.string().email('Format email tidak valid'),
@@ -150,9 +162,23 @@ export async function getOrganization(req: Request, res: Response) {
         include: {
           team: {
             include: {
+              members: {
+                include: {
+                  user: { select: { id: true, name: true, email: true, avatarUrl: true } },
+                },
+                orderBy: { joinedAt: 'asc' },
+              },
               projects: {
                 where: { status: 'ACTIVE' },
-                select: { id: true, name: true, status: true },
+                select: {
+                  id: true,
+                  name: true,
+                  status: true,
+                  columns: {
+                    orderBy: { order: 'asc' },
+                    select: { id: true, name: true, color: true, order: true },
+                  },
+                },
                 orderBy: { name: 'asc' },
               },
             },
@@ -169,6 +195,7 @@ export async function getOrganization(req: Request, res: Response) {
       },
       tasks: {
         include: {
+          ...assigneesInclude,
           project: {
             include: {
               team: { select: { id: true, name: true } },
@@ -183,7 +210,13 @@ export async function getOrganization(req: Request, res: Response) {
   });
 
   if (!organization) return sendError(res, 404, 'Organisasi tidak ditemukan');
-  return res.json({ success: true, data: organization });
+  return res.json({
+    success: true,
+    data: {
+      ...organization,
+      tasks: organization.tasks.map((t) => withAssignees(t)),
+    },
+  });
 }
 
 export async function updateOrganization(req: Request, res: Response) {
@@ -226,32 +259,56 @@ export async function deleteOrganization(req: Request, res: Response) {
 export async function connectTeam(req: Request, res: Response) {
   if (!req.userId) return sendError(res, 401, 'Tidak terautentikasi');
   const { id } = req.params;
-  const { teamId } = z.object({ teamId: z.string().min(1) }).parse(req.body);
+  const parsed = connectTeamSchema.parse(req.body);
 
   const membership = await getOrgMembership(id, req.userId);
   if (!membership) return sendError(res, 403, 'Bukan anggota organisasi ini');
 
-  const team = await prisma.team.findUnique({ where: { id: teamId } });
-  if (!team) return sendError(res, 404, 'Tim tidak ditemukan');
+  const requestedIds = uniqIds([
+    ...(parsed.teamIds ?? []),
+    ...(parsed.teamId ? [parsed.teamId] : []),
+  ]);
+  if (requestedIds.length === 0) {
+    return sendError(res, 422, 'Minimal satu tim harus dipilih');
+  }
 
-  const conn = await prisma.organizationTeam.upsert({
+  const validTeams = await prisma.team.findMany({
     where: {
-      organizationId_teamId: {
-        organizationId: id,
-        teamId,
-      },
+      id: { in: requestedIds },
+      NOT: { id: { startsWith: 'personal-' } },
+      members: { some: { userId: req.userId } },
     },
-    create: {
-      organizationId: id,
-      teamId,
-    },
-    update: {},
-    include: {
-      team: true,
-    },
+    select: { id: true },
   });
+  if (validTeams.length !== requestedIds.length) {
+    return sendError(res, 404, 'Tim tidak ditemukan atau Anda bukan anggotanya');
+  }
 
-  return res.json({ success: true, data: conn });
+  const connections = await prisma.$transaction(
+    requestedIds.map((teamId) =>
+      prisma.organizationTeam.upsert({
+        where: {
+          organizationId_teamId: {
+            organizationId: id,
+            teamId,
+          },
+        },
+        create: {
+          organizationId: id,
+          teamId,
+        },
+        update: {},
+        include: {
+          team: true,
+        },
+      }),
+    ),
+  );
+
+  return res.json({
+    success: true,
+    data: parsed.teamIds !== undefined ? connections : connections[0],
+  });
 }
 
 export async function disconnectTeam(req: Request, res: Response) {
@@ -431,12 +488,35 @@ export async function sendTaskToProject(req: Request, res: Response) {
     return sendError(res, 422, 'Project tidak berada dalam tim yang terhubung dengan organisasi ini');
   }
 
-  // Cari kolom pertama project
-  const firstCol = await prisma.boardColumn.findFirst({
-    where: { projectId: project.id },
-    orderBy: { order: 'asc' },
-  });
-  if (!firstCol) return sendError(res, 422, 'Project belum memiliki kolom kanban');
+  // Validasi kolom tujuan jika dipilih, atau gunakan kolom pertama project
+  let targetColumnId = body.columnId ?? null;
+  if (targetColumnId) {
+    const col = await prisma.boardColumn.findFirst({
+      where: { id: targetColumnId, projectId: project.id },
+      select: { id: true },
+    });
+    if (!col) return sendError(res, 422, 'Kolom tidak valid');
+  } else {
+    const firstCol = await prisma.boardColumn.findFirst({
+      where: { projectId: project.id },
+      orderBy: { order: 'asc' },
+      select: { id: true },
+    });
+    if (!firstCol) return sendError(res, 422, 'Project belum memiliki kolom kanban');
+    targetColumnId = firstCol.id;
+  }
+
+  // Validasi assignee agar hanya anggota tim tujuan yang dapat ditugaskan
+  const requestedAssigneeIds = uniqIds(body.assigneeIds);
+  if (requestedAssigneeIds.length > 0) {
+    const teamMembers = await prisma.teamMember.findMany({
+      where: { teamId: project.teamId, userId: { in: requestedAssigneeIds } },
+      select: { userId: true },
+    });
+    if (teamMembers.length !== requestedAssigneeIds.length) {
+      return sendError(res, 422, 'Sebagian anggota yang dipilih bukan anggota tim tujuan');
+    }
+  }
 
   // Buat task dengan approval: PENDING
   const task = await prisma.$transaction(async (tx) => {
@@ -449,7 +529,7 @@ export async function sendTaskToProject(req: Request, res: Response) {
     return tx.task.create({
       data: {
         projectId: project.id,
-        columnId: firstCol.id,
+        columnId: targetColumnId,
         number: (last?.number ?? 0) + 1,
         title: body.title,
         description: body.description,
@@ -458,14 +538,29 @@ export async function sendTaskToProject(req: Request, res: Response) {
         approval: 'PENDING',
         createdById: req.userId,
         organizationId: id,
+        ...(requestedAssigneeIds.length > 0
+          ? { assignees: { create: requestedAssigneeIds.map((userId) => ({ userId })) } }
+          : {}),
       },
       include: {
+        ...assigneesInclude,
+        ...createdBySelect,
+        ...columnSelect,
         project: { include: { team: true } },
-        column: true,
-        createdBy: { select: { id: true, name: true } },
       },
     });
   });
+
+  if (requestedAssigneeIds.length > 0 && req.userId) {
+    await prisma.taskActivity.createMany({
+      data: requestedAssigneeIds.map((targetUserId) => ({
+        taskId: task.id,
+        actorId: req.userId!,
+        kind: 'ASSIGNED' as const,
+        targetUserId,
+      })),
+    });
+  }
 
   // Notifikasi ke seluruh admin tim / approver project
   const teamAdmins = await prisma.teamMember.findMany({
@@ -485,5 +580,5 @@ export async function sendTaskToProject(req: Request, res: Response) {
     emitToUser(admin.userId, 'notification:new', notif);
   }
 
-  return res.status(201).json({ success: true, data: task });
+  return res.status(201).json({ success: true, data: withAssignees(task) });
 }
