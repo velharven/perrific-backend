@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma';
 import { sendError } from '../lib/errors';
 import { emitToUser } from '../lib/socket';
 import { assigneesInclude, columnSelect, createdBySelect, uniqIds, withAssignees } from '../lib/taskAssignees';
+import { findUserByMemberIdentifier } from '../lib/organizationMember';
 
 const createOrgSchema = z.object({
   name: z.string().trim().min(1, 'Nama organisasi wajib diisi').max(60, 'Nama maksimal 60 karakter'),
@@ -41,9 +42,23 @@ const connectTeamSchema = z
     message: 'Minimal satu tim harus dipilih',
   });
 
-const addMemberSchema = z.object({
-  email: z.string().email('Format email tidak valid'),
-});
+const orgMemberUserSelect = {
+  id: true,
+  name: true,
+  email: true,
+  username: true,
+  avatarUrl: true,
+} as const;
+
+const addMemberSchema = z
+  .object({
+    identifier: z.string().trim().min(1).optional(),
+    email: z.string().trim().min(1).optional(),
+    username: z.string().trim().min(1).optional(),
+  })
+  .refine((d) => Boolean(d.identifier || d.email || d.username), {
+    message: 'Email atau username wajib diisi',
+  });
 
 // Helper: Cek apakah user adalah anggota organisasi
 async function getOrgMembership(orgId: string, userId: string) {
@@ -69,7 +84,7 @@ export async function listMyOrganizations(req: Request, res: Response) {
       members: {
         include: {
           user: {
-            select: { id: true, name: true, email: true, avatarUrl: true },
+            select: orgMemberUserSelect,
           },
         },
       },
@@ -119,7 +134,7 @@ export async function createOrganization(req: Request, res: Response) {
       members: {
         include: {
           user: {
-            select: { id: true, name: true, email: true, avatarUrl: true },
+            select: orgMemberUserSelect,
           },
         },
       },
@@ -153,7 +168,7 @@ export async function getOrganization(req: Request, res: Response) {
       members: {
         include: {
           user: {
-            select: { id: true, name: true, email: true, avatarUrl: true },
+            select: orgMemberUserSelect,
           },
         },
         orderBy: { joinedAt: 'asc' },
@@ -333,15 +348,26 @@ export async function disconnectTeam(req: Request, res: Response) {
 export async function addMember(req: Request, res: Response) {
   if (!req.userId) return sendError(res, 401, 'Tidak terautentikasi');
   const { id } = req.params;
-  const { email } = addMemberSchema.parse(req.body);
+  const body = addMemberSchema.parse(req.body);
 
   const membership = await getOrgMembership(id, req.userId);
   if (!membership || membership.role !== 'ADMIN') {
     return sendError(res, 403, 'Hanya admin organisasi yang dapat menambah anggota');
   }
 
-  const targetUser = await prisma.user.findUnique({ where: { email } });
-  if (!targetUser) return sendError(res, 404, 'Pengguna dengan email tersebut tidak ditemukan');
+  const rawIdentifier =
+    body.identifier ?? (body.username ? `@${body.username.replace(/^@/, '')}` : body.email ?? '');
+  const lookup = await findUserByMemberIdentifier(rawIdentifier, prisma);
+  if (!lookup.ok) return sendError(res, 422, lookup.message);
+
+  const targetUser = lookup.user;
+  if (!targetUser) {
+    const notFoundMessage =
+      lookup.kind === 'email'
+        ? 'Pengguna dengan email tersebut tidak ditemukan'
+        : 'Pengguna dengan username tersebut tidak ditemukan';
+    return sendError(res, 404, notFoundMessage);
+  }
 
   const existing = await prisma.organizationMember.findUnique({
     where: {
@@ -361,7 +387,7 @@ export async function addMember(req: Request, res: Response) {
     },
     include: {
       user: {
-        select: { id: true, name: true, email: true, avatarUrl: true },
+        select: orgMemberUserSelect,
       },
     },
   });
