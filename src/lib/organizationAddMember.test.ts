@@ -424,6 +424,18 @@ test(
       await addMember(makeReq(admin.id, { id: org.id }, { identifier: 'bad@' }), invalidRes.res);
       assert.equal(invalidRes.statusCode, 422);
       assert.equal(invalidRes.body?.success, false);
+
+      // 7b. Legacy { email } must reject non-email strings as 422 instead of username lookup
+      for (const badEmail of ['not-an-email', `@${candidate.username}`, candidate.username!]) {
+        const legacyInvalidRes = createMockRes();
+        await addMember(
+          makeReq(admin.id, { id: org.id }, { email: badEmail }),
+          legacyInvalidRes.res,
+        );
+        assert.equal(legacyInvalidRes.statusCode, 422);
+        assert.equal(legacyInvalidRes.body?.success, false);
+        assert.equal(legacyInvalidRes.body?.message, 'Format email tidak valid');
+      }
     } finally {
       await prisma.organization.deleteMany({ where: { id: org.id } });
       await prisma.user.deleteMany({
