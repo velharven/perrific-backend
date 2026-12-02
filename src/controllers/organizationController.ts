@@ -4,7 +4,11 @@ import { prisma } from '../lib/prisma';
 import { sendError } from '../lib/errors';
 import { emitToUser } from '../lib/socket';
 import { assigneesInclude, columnSelect, createdBySelect, uniqIds, withAssignees } from '../lib/taskAssignees';
-import { findUserByMemberIdentifier, parseMemberIdentifier } from '../lib/organizationMember';
+import {
+  findUserByMemberIdentifier,
+  findUserByParsedIdentifier,
+  parseMemberIdentifier,
+} from '../lib/organizationMember';
 
 const createOrgSchema = z.object({
   name: z.string().trim().min(1, 'Nama organisasi wajib diisi').max(60, 'Nama maksimal 60 karakter'),
@@ -355,22 +359,28 @@ export async function addMember(req: Request, res: Response) {
     return sendError(res, 403, 'Hanya admin organisasi yang dapat menambah anggota');
   }
 
+  let lookupKind: 'email' | 'username';
+  let targetUser;
+
   if (!body.identifier && !body.username && body.email) {
     const parsedEmail = parseMemberIdentifier(body.email);
     if (!parsedEmail.ok || parsedEmail.kind !== 'email') {
       return sendError(res, 422, 'Format email tidak valid');
     }
+    lookupKind = 'email';
+    targetUser = await findUserByParsedIdentifier(parsedEmail, prisma);
+  } else {
+    const rawIdentifier =
+      body.identifier ?? (body.username ? `@${body.username.replace(/^@/, '')}` : '');
+    const lookup = await findUserByMemberIdentifier(rawIdentifier, prisma);
+    if (!lookup.ok) return sendError(res, 422, lookup.message);
+    lookupKind = lookup.kind;
+    targetUser = lookup.user;
   }
 
-  const rawIdentifier =
-    body.identifier ?? (body.username ? `@${body.username.replace(/^@/, '')}` : body.email ?? '');
-  const lookup = await findUserByMemberIdentifier(rawIdentifier, prisma);
-  if (!lookup.ok) return sendError(res, 422, lookup.message);
-
-  const targetUser = lookup.user;
   if (!targetUser) {
     const notFoundMessage =
-      lookup.kind === 'email'
+      lookupKind === 'email'
         ? 'Pengguna dengan email tersebut tidak ditemukan'
         : 'Pengguna dengan username tersebut tidak ditemukan';
     return sendError(res, 404, notFoundMessage);

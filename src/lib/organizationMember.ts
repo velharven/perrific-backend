@@ -4,8 +4,7 @@ const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
 const emailSchema = z.string().email();
 
 export type ParsedMemberIdentifierResult =
-  | { ok: true; kind: 'email' | 'username'; value: string }
-  | { ok: false; message: string };
+  { ok: true; kind: 'email' | 'username'; value: string } | { ok: false; message: string };
 
 /** Mem-parsing input identifier anggota organisasi (email atau username dengan/tanpa awalan @). */
 export function parseMemberIdentifier(raw: string): ParsedMemberIdentifierResult {
@@ -43,10 +42,27 @@ export interface MemberLookupClient<TUser> {
 }
 
 export type MemberUserLookupResult<TUser> =
-  | { ok: true; kind: 'email' | 'username'; user: TUser | null }
-  | { ok: false; message: string };
+  { ok: true; kind: 'email' | 'username'; user: TUser | null } | { ok: false; message: string };
 
-/** Mencari pengguna berdasarkan email (case-insensitive) atau username dari satu input identifier. */
+export type ParsedMemberIdentifierSuccess = Extract<ParsedMemberIdentifierResult, { ok: true }>;
+
+/** Menjalankan query lookup user berdasarkan hasil parsing identifier yang sudah valid. */
+export async function findUserByParsedIdentifier<TUser>(
+  parsed: ParsedMemberIdentifierSuccess,
+  client: MemberLookupClient<TUser>,
+): Promise<TUser | null> {
+  if (parsed.kind === 'email') {
+    return client.user.findFirst({
+      where: { email: { equals: parsed.value, mode: 'insensitive' } },
+    });
+  }
+  return client.user.findUnique({ where: { username: parsed.value } });
+}
+
+/**
+ * Mencari pengguna berdasarkan email (case-insensitive) atau username
+ * dari satu input identifier.
+ */
 export async function findUserByMemberIdentifier<TUser>(
   raw: string,
   client: MemberLookupClient<TUser>,
@@ -54,10 +70,6 @@ export async function findUserByMemberIdentifier<TUser>(
   const parsed = parseMemberIdentifier(raw);
   if (!parsed.ok) return parsed;
 
-  const user =
-    parsed.kind === 'email'
-      ? await client.user.findFirst({ where: { email: { equals: parsed.value, mode: 'insensitive' } } })
-      : await client.user.findUnique({ where: { username: parsed.value } });
-
+  const user = await findUserByParsedIdentifier(parsed, client);
   return { ok: true, kind: parsed.kind, user };
 }
