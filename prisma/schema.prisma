@@ -626,6 +626,7 @@ model Organization {
 
   createdBy        User                 @relation("OrgCreator", fields: [createdById], references: [id], onDelete: Cascade)
   members          OrganizationMember[]
+  roles            OrganizationRole[]
   connectedTeams   OrganizationTeam[]
   projectProposals ProjectProposal[]
   tasks            Task[]
@@ -633,17 +634,35 @@ model Organization {
   @@map("organizations")
 }
 
+model OrganizationRole {
+  id             String   @id @default(uuid())
+  organizationId String
+  name           String
+  system         String?  // ADMIN | null (null = Asisten, Member, atau role custom)
+  permissions    String[] @default([])
+  createdAt      DateTime @default(now())
+
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members        OrganizationMember[]
+
+  @@unique([organizationId, name])
+  @@map("organization_roles")
+}
+
 model OrganizationMember {
-  id             String       @id @default(uuid())
+  id             String   @id @default(uuid())
   organizationId String
   userId         String
-  role           TeamRole     @default(MEMBER)
-  joinedAt       DateTime     @default(now())
+  role           TeamRole @default(MEMBER)
+  roleId         String?
+  joinedAt       DateTime @default(now())
 
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgRole        OrganizationRole? @relation(fields: [roleId], references: [id], onDelete: SetNull)
 
   @@unique([organizationId, userId])
+  @@index([organizationId])
   @@map("organization_members")
 }
 

@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma';
 import { sendError } from '../lib/errors';
 import { AVATAR_RE, avatarUrlField } from '../lib/avatar';
 import { assigneesInclude, columnSelect, createdBySelect, uniqIds, watchersInclude, withAssignees, withWatchers } from '../lib/taskAssignees';
+import { teamPublicSelect } from '../lib/inviteCode';
 import { emitToTeamMembers, emitToUser } from '../lib/socket';
 import { can, createDefaultRoles, ensureProjectMember, PERMISSIONS } from '../lib/permissions';
 import type { PermissionKey } from '../lib/permissions';
@@ -117,7 +118,7 @@ export async function setActivePersonalProject(req: Request, res: Response) {
 export async function getProject(req: Request, res: Response) {
   const project = await prisma.project.findUnique({
     where: { id: req.params.projectId },
-    include: { team: true },
+    include: { team: { select: teamPublicSelect } },
   });
   if (!project) return sendError(res, 404, 'Proyek tidak ditemukan');
   return res.json({ success: true, data: project });

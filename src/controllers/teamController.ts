@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { sendError } from '../lib/errors';
 import { AVATAR_RE, avatarUrlField } from '../lib/avatar';
-import { randomInviteCode, encryptInviteCode, decryptInviteCode } from '../lib/inviteCode';
+import { randomInviteCode, encryptInviteCode, decryptEncryptedInviteCode } from '../lib/inviteCode';
 import { assigneesInclude, columnSelect, createdBySelect, withAssignees } from '../lib/taskAssignees';
 import { canAny, createDefaultRoles, ensureProjectMember } from '../lib/permissions';
 import { emitToTeamMembers, emitToUser } from '../lib/socket';
@@ -30,6 +30,33 @@ function isUniqueConflict(e: unknown) {
   return (e as { code?: string })?.code === 'P2002';
 }
 
+async function canManageTeamInvite(
+  userId: string | undefined,
+  teamId: string,
+  role?: string,
+): Promise<boolean> {
+  if (!userId) return false;
+  if (role === 'ADMIN') return true;
+  return canAny(userId, teamId, 'invite.manage');
+}
+
+/**
+ * Serialisasi respons tim tanpa membocorkan plaintext inviteCode.
+ * inviteToken dan inviteExpiresAt hanya dikirim untuk admin atau role berizin invite.manage.
+ */
+export function serializeTeamInvite<T extends { inviteCode: string | null; inviteExpiresAt: Date | null }>(
+  team: T,
+  canManageInvite: boolean,
+) {
+  return {
+    ...team,
+    inviteCode: null,
+    inviteToken: canManageInvite && team.inviteCode ? encryptInviteCode(team.inviteCode) : null,
+    inviteExpiresAt: canManageInvite ? team.inviteExpiresAt : null,
+    canManageInvite,
+  };
+}
+
 export async function listMyTeams(req: Request, res: Response) {
   const teams = await prisma.team.findMany({
     where: {
@@ -47,16 +74,12 @@ export async function listMyTeams(req: Request, res: Response) {
       },
     },
   });
-  // Kode invite + kedaluwarsa hanya untuk admin tim atau role kelola invite.
+  // Token invite + kedaluwarsa hanya untuk admin tim atau role kelola invite.
   const data = await Promise.all(
     teams.map(async (t) => {
-      if (t.members.some((m) => m.userId === req.userId && m.role === 'ADMIN')) {
-        return { ...t, inviteToken: t.inviteCode ? encryptInviteCode(t.inviteCode) : null, canManageInvite: true };
-      }
-      if (await canAny(req.userId, t.id, 'invite.manage')) {
-        return { ...t, inviteToken: t.inviteCode ? encryptInviteCode(t.inviteCode) : null, canManageInvite: true };
-      }
-      return { ...t, inviteCode: null, inviteToken: null, inviteExpiresAt: null, canManageInvite: false };
+      const mine = t.members.find((m) => m.userId === req.userId);
+      const canInvite = await canManageTeamInvite(req.userId, t.id, mine?.role);
+      return serializeTeamInvite(t, canInvite);
     }),
   );
   return res.json({ success: true, data });
@@ -111,7 +134,7 @@ export async function createTeam(req: Request, res: Response) {
   await emitToTeamMembers(team.id, 'team:updated', { teamId: team.id, action: 'CREATED' });
   return res.status(201).json({
     success: true,
-    data: { ...team, inviteToken: team.inviteCode ? encryptInviteCode(team.inviteCode) : null, canManageInvite: true },
+    data: serializeTeamInvite(team, true),
   });
 }
 
@@ -121,27 +144,12 @@ export async function getTeam(req: Request, res: Response) {
     include: { members: { include: { user: { select: { id: true, name: true, email: true, avatarUrl: true } } } } },
   });
   if (!team) return sendError(res, 404, 'Tim tidak ditemukan');
-  // Kode invite hanya untuk admin tim atau role kelola invite.
-  if (req.userId) {
-    const membership = await prisma.teamMember.findUnique({
-      where: { userId_teamId: { userId: req.userId, teamId: team.id } },
-    });
-    const canInvite =
-      membership?.role === 'ADMIN' || (await canAny(req.userId, team.id, 'invite.manage'));
-    if (canInvite) {
-      return res.json({
-        success: true,
-        data: {
-          ...team,
-          inviteToken: team.inviteCode ? encryptInviteCode(team.inviteCode) : null,
-          canManageInvite: true,
-        },
-      });
-    }
-  }
+  // Token invite hanya untuk admin tim atau role kelola invite.
+  const membership = req.userId ? team.members.find((m) => m.userId === req.userId) : undefined;
+  const canInvite = await canManageTeamInvite(req.userId, team.id, membership?.role);
   return res.json({
     success: true,
-    data: { ...team, inviteCode: null, inviteToken: null, inviteExpiresAt: null, canManageInvite: false },
+    data: serializeTeamInvite(team, canInvite),
   });
 }
 
@@ -167,7 +175,8 @@ export async function updateTeam(req: Request, res: Response) {
     .catch(() => null);
   if (!team) return sendError(res, 404, 'Tim tidak ditemukan');
   await emitToTeamMembers(teamId, 'team:updated', { teamId, action: 'UPDATED' });
-  return res.json({ success: true, data: team });
+  const canInvite = await canManageTeamInvite(req.userId, teamId, membership.role);
+  return res.json({ success: true, data: serializeTeamInvite(team, canInvite) });
 }
 
 export async function deleteTeam(req: Request, res: Response) {
@@ -190,21 +199,20 @@ const joinTeamSchema = z.object({
   code: z
     .string()
     .trim()
-    .min(4)
+    .min(1)
     .max(500),
 });
 
-// Masuk tim pakai kode invite: membuat permintaan PENDING yang disetujui admin
+// Masuk tim pakai link undangan terenkripsi: membuat permintaan PENDING yang disetujui admin
 // (tab Persetujuan). Email langsung oleh admin tetap tanpa antre.
 export async function joinTeam(req: Request, res: Response) {
   const { code: rawCode } = joinTeamSchema.parse(req.body);
   if (!req.userId) return sendError(res, 401, 'Tidak terautentikasi');
 
-  // Dekripsi jika input merupakan token terenkripsi. Jika bukan, normalisasi kode pendek manual
-  const resolved = decryptInviteCode(rawCode);
-  const code = resolved === rawCode
-    ? rawCode.replace(/\s+/g, '').toUpperCase()
-    : resolved;
+  const code = decryptEncryptedInviteCode(rawCode);
+  if (!code) {
+    return sendError(res, 400, 'Link undangan tidak valid atau bukan link terenkripsi.');
+  }
 
   const team = await prisma.team.findUnique({ where: { inviteCode: code } });
   if (!team) return sendError(res, 404, 'Kode tim tidak ditemukan. Periksa lagi kodenya.');
@@ -276,11 +284,7 @@ export async function updateInvite(req: Request, res: Response) {
   if (!team) return sendError(res, 404, 'Tim tidak ditemukan');
   return res.json({
     success: true,
-    data: {
-      ...team,
-      inviteToken: team.inviteCode ? encryptInviteCode(team.inviteCode) : null,
-      canManageInvite: true,
-    },
+    data: serializeTeamInvite(team, true),
   });
 }
 
